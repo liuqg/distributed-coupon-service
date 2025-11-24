@@ -1,98 +1,62 @@
 package com.example.coupon.infrastructure.lock;
 
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Component;
+
 import java.util.Collections;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.locks.Lock;
-import java.util.concurrent.locks.ReentrantLock;
 
+@Slf4j
 @Component
 public class RedisDistributedLock {
+    private static final String LOCK_PREFIX = "coupon:lock:";
+    private static final String UNLOCK_SCRIPT = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end";
 
     private final RedisTemplate<String, String> redisTemplate;
-    private final String lockKeyPrefix;
-    private final long expireTime;
-    private final long waitTime;
-
-    // Lua script to release lock atomically
-    private static final String RELEASE_LOCK_SCRIPT = "\n" +
-            "if redis.call('get', KEYS[1]) == ARGV[1] then\n" +
-            "    return redis.call('del', KEYS[1])\n" +
-            "else\n" +
-            "    return 0\n" +
-            "end\n";
-
-    private final DefaultRedisScript<Long> releaseLockScript;
 
     public RedisDistributedLock(RedisTemplate<String, String> redisTemplate) {
         this.redisTemplate = redisTemplate;
-        this.lockKeyPrefix = "coupon-service:lock:";
-        this.expireTime = 3000; // 3 seconds
-        this.waitTime = 1000; // 1 second
-        this.releaseLockScript = new DefaultRedisScript<>(RELEASE_LOCK_SCRIPT, Long.class);
     }
 
     /**
-     * Acquire a distributed lock
-     * @param lockName lock identifier
-     * @return lock token if acquired, null otherwise
+     * 获取分布式锁
+     * @param lockKey 锁的键
+     * @param requestId 请求ID
+     * @param expireTime 过期时间
+     * @param timeUnit 时间单位
+     * @return 是否获取成功
      */
-    public String acquireLock(String lockName) {
-        String lockKey = lockKeyPrefix + lockName;
-        String lockToken = generateLockToken();
-        long startTime = System.currentTimeMillis();
-
-        try {
-            while (System.currentTimeMillis() - startTime < waitTime) {
-                // Try to acquire lock
-                Boolean acquired = redisTemplate.opsForValue()
-                        .setIfAbsent(lockKey, lockToken, expireTime, TimeUnit.MILLISECONDS);
-
-                if (Boolean.TRUE.equals(acquired)) {
-                    return lockToken;
-                }
-
-                // Wait a bit before trying again
-                Thread.sleep(100);
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
-
-        return null;
+    public boolean acquireLock(String lockKey, String requestId, long expireTime, TimeUnit timeUnit) {
+        String key = LOCK_PREFIX + lockKey;
+        Boolean result = redisTemplate.opsForValue().setIfAbsent(key, requestId, expireTime, timeUnit);
+        return Boolean.TRUE.equals(result);
     }
 
     /**
-     * Release a distributed lock
-     * @param lockName lock identifier
-     * @param lockToken lock token
-     * @return true if released successfully, false otherwise
+     * 释放分布式锁
+     * @param lockKey 锁的键
+     * @param requestId 请求ID
+     * @return 是否释放成功
      */
-    public boolean releaseLock(String lockName, String lockToken) {
-        if (lockToken == null) {
-            return false;
-        }
+    public boolean releaseLock(String lockKey, String requestId) {
+        String key = LOCK_PREFIX + lockKey;
+        DefaultRedisScript<Long> script = new DefaultRedisScript<>();
+        script.setScriptText(UNLOCK_SCRIPT);
+        script.setResultType(Long.class);
 
-        String lockKey = lockKeyPrefix + lockName;
-        try {
-            Long result = redisTemplate.execute(
-                    releaseLockScript,
-                    Collections.singletonList(lockKey),
-                    lockToken
-            );
-            return result != null && result == 1;
-        } catch (Exception e) {
-            return false;
-        }
+        Long result = redisTemplate.execute(script, Collections.singletonList(key), requestId);
+        return Long.valueOf(1).equals(result);
     }
 
     /**
-     * Generate a unique lock token
-     * @return unique token
+     * 获取优惠券核销锁的键
+     * @param couponCode 优惠券代码
+     * @param userId 用户ID
+     * @return 锁的键
      */
-    private String generateLockToken() {
-        return Thread.currentThread().getId() + "-" + System.currentTimeMillis() + "-" + System.nanoTime();
+    public String getCouponLockKey(String couponCode, Long userId) {
+        return String.format("redeem:%s:%d", couponCode, userId);
     }
 }

@@ -1,44 +1,43 @@
 package com.example.coupon.domain.entity;
 
 import jakarta.persistence.*;
-import lombok.Getter;
-import lombok.Setter;
+import lombok.AllArgsConstructor;
+import lombok.Builder;
+import lombok.Data;
+import lombok.NoArgsConstructor;
+
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.List;
 
-@Getter
-@Setter
+@Data
+@Builder
+@NoArgsConstructor
+@AllArgsConstructor
 @Entity
-@Table(name = "coupon")
-public class Coupon extends BaseEntity {
-
-    public enum CouponType {
-        FLAT_DISCOUNT, PERCENTAGE_DISCOUNT, FREE_SHIPPING
-    }
-
-    public enum CouponStatus {
-        ACTIVE, EXPIRED, USED, CANCELLED
-    }
+@Table(name = "coupons")
+public class Coupon {
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
 
     @Column(name = "user_id", nullable = false)
     private Long userId;
 
-    @Column(name = "coupon_code", nullable = false, unique = true, length = 32)
+    @Column(name = "coupon_code", nullable = false, unique = true)
     private String couponCode;
 
-    @Enumerated(EnumType.STRING)
-    @Column(name = "type", nullable = false)
-    private CouponType type;
+    @Column(name = "coupon_type", nullable = false)
+    private String couponType;
 
-    @Column(name = "discount_value", nullable = false, precision = 10, scale = 2)
-    private BigDecimal discountValue;
+    @Column(name = "discount_amount")
+    private BigDecimal discountAmount;
 
-    @Column(name = "min_order_amount", precision = 10, scale = 2)
+    @Column(name = "discount_percentage")
+    private Integer discountPercentage;
+
+    @Column(name = "min_order_amount")
     private BigDecimal minOrderAmount;
-
-    @Column(name = "max_discount_amount", precision = 10, scale = 2)
-    private BigDecimal maxDiscountAmount;
 
     @Column(name = "valid_from", nullable = false)
     private LocalDateTime validFrom;
@@ -46,51 +45,24 @@ public class Coupon extends BaseEntity {
     @Column(name = "valid_to", nullable = false)
     private LocalDateTime validTo;
 
-    @Column(name = "applicable_categories", length = 512)
+    @Column(name = "max_usage", nullable = false)
+    private Integer maxUsage;
+
+    @Column(name = "used_count", nullable = false)
+    private Integer usedCount;
+
+    @Column(name = "applicable_categories")
     private String applicableCategories;
 
-    @Column(name = "applicable_products", length = 512)
+    @Column(name = "applicable_products")
     private String applicableProducts;
 
-    @Column(name = "max_usage_per_user", nullable = false)
-    private Integer maxUsagePerUser;
-
-    @Column(name = "total_quantity", nullable = false)
-    private Integer totalQuantity;
-
-    @Column(name = "used_quantity", nullable = false)
-    private Integer usedQuantity;
-
-    @Enumerated(EnumType.STRING)
     @Column(name = "status", nullable = false)
-    private CouponStatus status;
+    private String status;
 
-    @OneToMany(mappedBy = "coupon", cascade = CascadeType.ALL, fetch = FetchType.LAZY)
-    private List<OrderCoupon> orderCoupons;
+    @Column(name = "created_at", nullable = false)
+    private LocalDateTime createdAt;
 
-    // Business methods
-    public boolean isExpired() {
-        LocalDateTime now = LocalDateTime.now();
-        return now.isAfter(validTo) || now.isBefore(validFrom);
-    }
-
-    public boolean isAvailable() {
-        return status == CouponStatus.ACTIVE && !isExpired() && usedQuantity < totalQuantity;
-    }
-
-    public boolean canBeUsedBy(Long userId) {
-        return this.userId.equals(userId) && isAvailable();
-    }
-
-    public void markAsUsed() {
-        this.status = CouponStatus.USED;
-        this.usedQuantity++;
-    }
-
-    public void markAsCancelled() {
-        this.status = CouponStatus.CANCELLED;
-        if (usedQuantity > 0) {
-            this.usedQuantity--;
-        }
-    }
+    @Column(name = "updated_at", nullable = false)
+    private LocalDateTime updatedAt;
 }

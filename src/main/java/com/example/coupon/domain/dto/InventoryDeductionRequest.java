@@ -1,40 +1,36 @@
 package com.example.coupon.domain.dto;
 
-import jakarta.validation.Valid;
-import jakarta.validation.constraints.NotBlank;
-import jakarta.validation.constraints.NotEmpty;
+import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Positive;
+import lombok.AllArgsConstructor;
+import lombok.Builder;
 import lombok.Data;
+import lombok.NoArgsConstructor;
+
 import java.util.List;
 
 @Data
+@Builder
+@NoArgsConstructor
+@AllArgsConstructor
 public class InventoryDeductionRequest {
+    @NotNull(message = "Order number cannot be null")
+    private String orderNo;
 
-    @NotBlank(message = "Order number cannot be blank")
-    private String orderNumber;
-
-    @NotEmpty(message = "Inventory items cannot be empty")
-    @Valid
-    private List<InventoryItemDto> items;
+    @NotNull(message = "Inventory items cannot be null")
+    private List<InventoryItemDto> inventoryItems;
 
     @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
     public static class InventoryItemDto {
+        @NotNull(message = "Product ID cannot be null")
+        @Positive(message = "Product ID must be positive")
         private Long productId;
-        private Integer quantity;
-    }
 
-    // Static factory method
-    public static InventoryDeductionRequest fromRedeemRequest(RedeemCouponRequest request) {
-        InventoryDeductionRequest dto = new InventoryDeductionRequest();
-        dto.setOrderNumber(request.getOrderNumber());
-        List<InventoryItemDto> items = request.getOrderItems().stream()
-                .map(orderItem -> {
-                    InventoryItemDto inventoryItem = new InventoryItemDto();
-                    inventoryItem.setProductId(orderItem.getProductId());
-                    inventoryItem.setQuantity(orderItem.getQuantity());
-                    return inventoryItem;
-                })
-                .toList();
-        dto.setItems(items);
-        return dto;
+        @NotNull(message = "Quantity cannot be null")
+        @Positive(message = "Quantity must be positive")
+        private Integer quantity;
     }
 }

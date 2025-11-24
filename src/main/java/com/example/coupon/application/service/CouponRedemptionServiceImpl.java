@@ -4,359 +4,337 @@ import com.example.coupon.domain.dto.RedeemCouponRequest;
 import com.example.coupon.domain.dto.RedeemCouponResponse;
 import com.example.coupon.domain.dto.InventoryDeductionRequest;
 import com.example.coupon.domain.entity.Coupon;
+import com.example.coupon.domain.entity.User;
 import com.example.coupon.domain.entity.Order;
 import com.example.coupon.domain.entity.OrderItem;
-import com.example.coupon.domain.entity.OrderCoupon;
-import com.example.coupon.domain.entity.User;
 import com.example.coupon.domain.exception.CouponRedemptionException;
-import com.example.coupon.domain.exception.InventoryException;
 import com.example.coupon.domain.service.CouponRedemptionService;
 import com.example.coupon.domain.service.InventoryService;
-import com.example.coupon.infrastructure.repository.CouponRepository;
-import com.example.coupon.infrastructure.repository.OrderRepository;
-import com.example.coupon.infrastructure.repository.UserRepository;
 import com.example.coupon.infrastructure.lock.RedisDistributedLock;
 import com.example.coupon.infrastructure.mq.CouponRedemptionProducer;
+import com.example.coupon.infrastructure.repository.CouponRepository;
+import com.example.coupon.infrastructure.repository.UserRepository;
+import com.example.coupon.infrastructure.repository.OrderRepository;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
-import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
+
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.UUID;
 import java.util.stream.Collectors;
 
-@Service
-@RequiredArgsConstructor
 @Slf4j
+@Service
 public class CouponRedemptionServiceImpl implements CouponRedemptionService {
+    private static final String ERROR_CODE_COUPON_NOT_FOUND = "COUPON_NOT_FOUND";
+    private static final String ERROR_CODE_COUPON_EXPIRED = "COUPON_EXPIRED";
+    private static final String ERROR_CODE_COUPON_NOT_BELONG_TO_USER = "COUPON_NOT_BELONG_TO_USER";
+    private static final String ERROR_CODE_COUPON_ALREADY_USED = "COUPON_ALREADY_USED";
+    private static final String ERROR_CODE_COUPON_OUT_OF_USAGE = "COUPON_OUT_OF_USAGE";
+    private static final String ERROR_CODE_COUPON_NOT_APPLICABLE = "COUPON_NOT_APPLICABLE";
+    private static final String ERROR_CODE_USER_STATUS_INVALID = "USER_STATUS_INVALID";
+    private static final String ERROR_CODE_ORDER_ALREADY_EXISTS = "ORDER_ALREADY_EXISTS";
+    private static final String ERROR_CODE_INVENTORY_INSUFFICIENT = "INVENTORY_INSUFFICIENT";
+    private static final String ERROR_CODE_LOCK_ACQUIRE_FAILED = "LOCK_ACQUIRE_FAILED";
+    private static final String ERROR_CODE_UNKNOWN = "UNKNOWN_ERROR";
 
     private final CouponRepository couponRepository;
-    private final OrderRepository orderRepository;
     private final UserRepository userRepository;
+    private final OrderRepository orderRepository;
     private final InventoryService inventoryService;
-    private final RedisDistributedLock distributedLock;
-    private final CouponRedemptionProducer mqProducer;
+    private final RedisDistributedLock redisDistributedLock;
+    private final CouponRedemptionProducer couponRedemptionProducer;
+
+    public CouponRedemptionServiceImpl(
+            CouponRepository couponRepository,
+            UserRepository userRepository,
+            OrderRepository orderRepository,
+            InventoryService inventoryService,
+            RedisDistributedLock redisDistributedLock,
+            CouponRedemptionProducer couponRedemptionProducer) {
+        this.couponRepository = couponRepository;
+        this.userRepository = userRepository;
+        this.orderRepository = orderRepository;
+        this.inventoryService = inventoryService;
+        this.redisDistributedLock = redisDistributedLock;
+        this.couponRedemptionProducer = couponRedemptionProducer;
+    }
 
     @Override
     @Transactional(rollbackFor = Exception.class)
     public RedeemCouponResponse redeemCoupon(RedeemCouponRequest request) throws CouponRedemptionException {
-        String lockName = "coupon-redemption:" + request.getCouponCode() + ":" + request.getOrderNumber();
-        String lockToken = null;
+        log.info("Start redeeming coupon: orderNo={}, couponCode={}, userId={}",
+                request.getOrderNo(), request.getCouponCode(), request.getUserId());
+
+        // 1. 生成唯一请求ID
+        String requestId = UUID.randomUUID().toString();
+        String lockKey = redisDistributedLock.getCouponLockKey(request.getCouponCode(), request.getUserId());
 
         try {
-            // Acquire distributed lock to prevent duplicate redemption
-            lockToken = distributedLock.acquireLock(lockName);
-            if (lockToken == null) {
-                log.error("Failed to acquire distributed lock for coupon redemption: {}", lockName);
-                throw new CouponRedemptionException(CouponRedemptionException.ErrorCode.DISTRIBUTED_LOCK_FAILED);
+            // 2. 获取分布式锁
+            boolean lockAcquired = redisDistributedLock.acquireLock(lockKey, requestId, 30, java.util.concurrent.TimeUnit.SECONDS);
+            if (!lockAcquired) {
+                log.error("Failed to acquire lock for coupon redemption: orderNo={}, couponCode={}, userId={}",
+                        request.getOrderNo(), request.getCouponCode(), request.getUserId());
+                throw new CouponRedemptionException(ERROR_CODE_LOCK_ACQUIRE_FAILED, "Failed to acquire lock, please try again later");
             }
 
-            // Validate coupon before redemption
-            validateCoupon(request);
-
-            // Get coupon with lock
-            Coupon coupon = couponRepository.findByCouponCodeWithLock(request.getCouponCode())
-                    .orElseThrow(() -> new CouponRedemptionException(CouponRedemptionException.ErrorCode.COUPON_NOT_FOUND));
-
-            // Calculate discount amount
-            BigDecimal discountAmount = calculateDiscountAmount(coupon, request);
-            BigDecimal finalAmount = request.getOrderTotalAmount().subtract(discountAmount);
-            if (finalAmount.compareTo(BigDecimal.ZERO) < 0) {
-                finalAmount = BigDecimal.ZERO;
-            }
-
-            // Create order and related entities
-            Order order = createOrder(request, coupon, discountAmount, finalAmount);
-            orderRepository.save(order);
-
-            // Mark coupon as used
-            coupon.markAsUsed();
-            couponRepository.save(coupon);
-
-            try {
-                // Reserve inventory for the order
-                InventoryDeductionRequest inventoryRequest = InventoryDeductionRequest.fromRedeemRequest(request);
-                inventoryService.reserveInventory(inventoryRequest);
-            } catch (InventoryException e) {
-                log.error("Inventory reservation failed for order: {}", request.getOrderNumber(), e);
-                throw new CouponRedemptionException(CouponRedemptionException.ErrorCode.INVENTORY_SHORTAGE, e.getMessage());
-            }
-
-            // Send success message to MQ for asynchronous processing
-            mqProducer.sendRedemptionSuccessMessage(
-                    order.getOrderNumber(),
-                    coupon.getCouponCode(),
-                    order.getUserId(),
-                    discountAmount.doubleValue(),
-                    finalAmount.doubleValue()
-            );
-
-            log.info("Coupon redeemed successfully: Order={}, Coupon={}, Discount={}",
-                    order.getOrderNumber(), coupon.getCouponCode(), discountAmount);
-
-            return RedeemCouponResponse.success(order.getOrderNumber(), coupon.getCouponCode(), discountAmount, finalAmount);
-
+            // 3. 执行核销逻辑
+            return processCouponRedemption(request);
         } catch (CouponRedemptionException e) {
-            log.error("Coupon redemption failed: Order={}, Coupon={}, Error={}",
-                    request.getOrderNumber(), request.getCouponCode(), e.getMessage());
-            
-            // Send failed message to MQ
-            mqProducer.sendRedemptionFailedMessage(
-                    request.getOrderNumber(),
-                    request.getCouponCode(),
-                    request.getUserId(),
-                    e.getMessage()
-            );
-            
-            return RedeemCouponResponse.failure(
-                    request.getOrderNumber(),
-                    request.getCouponCode(),
-                    mapErrorCodeToStatus(e.getErrorCode()),
-                    e.getMessage()
-            );
+            log.error("Coupon redemption failed: orderNo={}, couponCode={}, userId={}, errorCode={}, errorMessage={}",
+                    request.getOrderNo(), request.getCouponCode(), request.getUserId(), e.getErrorCode(), e.getErrorMessage(), e);
+            throw e;
+        } catch (Exception e) {
+            log.error("Unexpected error during coupon redemption: orderNo={}, couponCode={}, userId={}, error={}",
+                    request.getOrderNo(), request.getCouponCode(), request.getUserId(), e.getMessage(), e);
+            throw new CouponRedemptionException(ERROR_CODE_UNKNOWN, "Unexpected error occurred, please try again later", e);
         } finally {
-            // Release distributed lock
-            if (lockToken != null) {
-                distributedLock.releaseLock(lockName, lockToken);
+            // 4. 释放分布式锁
+            boolean lockReleased = redisDistributedLock.releaseLock(lockKey, requestId);
+            if (!lockReleased) {
+                log.warn("Failed to release lock for coupon redemption: orderNo={}, couponCode={}, userId={}",
+                        request.getOrderNo(), request.getCouponCode(), request.getUserId());
             }
         }
     }
 
-    @Override
-    @Transactional(rollbackFor = Exception.class)
-    public void cancelCouponRedemption(String orderNumber, String couponCode) throws CouponRedemptionException {
-        // Implementation for canceling coupon redemption
-        // This would typically involve:
-        // 1. Finding the order and coupon
-        // 2. Marking the coupon as available again
-        // 3. Restoring inventory
-        // 4. Sending cancellation message to MQ
-        throw new UnsupportedOperationException("Cancel operation not implemented yet");
-    }
+    /**
+     * 处理优惠券核销逻辑
+     * @param request 核销请求
+     * @return 核销结果
+     * @throws CouponRedemptionException 核销失败时抛出
+     */
+    private RedeemCouponResponse processCouponRedemption(RedeemCouponRequest request) throws CouponRedemptionException {
+        // 1. 校验订单是否已存在
+        orderRepository.findByOrderNo(request.getOrderNo())
+                .ifPresent(order -> {
+                    throw new CouponRedemptionException(ERROR_CODE_ORDER_ALREADY_EXISTS, "Order already exists");
+                });
 
-    @Override
-    public void validateCoupon(RedeemCouponRequest request) throws CouponRedemptionException {
-        // Check if order already exists
-        if (orderRepository.existsByOrderNumberAndCouponCode(request.getOrderNumber(), request.getCouponCode())) {
-            throw new CouponRedemptionException(CouponRedemptionException.ErrorCode.ORDER_ALREADY_EXISTS);
-        }
-
-        // Check if coupon exists and is available
-        Coupon coupon = couponRepository.findByCouponCode(request.getCouponCode())
-                .orElseThrow(() -> new CouponRedemptionException(CouponRedemptionException.ErrorCode.COUPON_NOT_FOUND));
-
-        // Check if coupon is expired
-        if (coupon.isExpired()) {
-            throw new CouponRedemptionException(CouponRedemptionException.ErrorCode.COUPON_EXPIRED);
-        }
-
-        // Check if coupon is already used
-        if (coupon.getStatus() == Coupon.CouponStatus.USED) {
-            throw new CouponRedemptionException(CouponRedemptionException.ErrorCode.COUPON_ALREADY_USED);
-        }
-
-        // Check if coupon belongs to the user
-        if (!coupon.getUserId().equals(request.getUserId())) {
-            throw new CouponRedemptionException(CouponRedemptionException.ErrorCode.COUPON_NOT_BELONG_TO_USER);
-        }
-
-        // Check if coupon has sufficient quantity
-        if (coupon.getUsedQuantity() >= coupon.getTotalQuantity()) {
-            throw new CouponRedemptionException(CouponRedemptionException.ErrorCode.COUPON_QUANTITY_EXCEEDED);
-        }
-
-        // Check if user is valid
+        // 2. 校验用户状态
         User user = userRepository.findById(request.getUserId())
-                .orElseThrow(() -> new CouponRedemptionException(CouponRedemptionException.ErrorCode.USER_STATUS_INVALID));
-
-        if (!user.isActive()) {
-            throw new CouponRedemptionException(CouponRedemptionException.ErrorCode.USER_STATUS_INVALID);
+                .orElseThrow(() -> new CouponRedemptionException(ERROR_CODE_USER_STATUS_INVALID, "User not found"));
+        if (!"ACTIVE".equals(user.getStatus())) {
+            throw new CouponRedemptionException(ERROR_CODE_USER_STATUS_INVALID, "User status is invalid");
         }
 
-        if (!user.canUseCoupons()) {
-            throw new CouponRedemptionException(CouponRedemptionException.ErrorCode.USER_CREDIT_INSUFFICIENT);
+        // 3. 校验优惠券
+        Coupon coupon = couponRepository.findByCouponCodeWithLock(request.getCouponCode())
+                .orElseThrow(() -> new CouponRedemptionException(ERROR_CODE_COUPON_NOT_FOUND, "Coupon not found"));
+
+        validateCoupon(coupon, request);
+
+        // 4. 计算折扣金额
+        BigDecimal discountAmount = calculateDiscountAmount(coupon, request.getTotalAmount());
+        BigDecimal finalAmount = request.getTotalAmount().subtract(discountAmount);
+
+        // 5. 扣减库存
+        InventoryDeductionRequest inventoryRequest = buildInventoryDeductionRequest(request);
+        try {
+            inventoryService.deductInventory(inventoryRequest);
+        } catch (CouponRedemptionException e) {
+            if (ERROR_CODE_INVENTORY_INSUFFICIENT.equals(e.getErrorCode())) {
+                throw e;
+            }
+            // 其他库存错误，尝试恢复库存
+            inventoryService.restoreInventory(inventoryRequest);
+            throw e;
         }
 
-        // Check if order meets minimum amount requirement
-        if (coupon.getMinOrderAmount() != null && 
-            request.getOrderTotalAmount().compareTo(coupon.getMinOrderAmount()) < 0) {
-            throw new CouponRedemptionException(CouponRedemptionException.ErrorCode.MIN_ORDER_AMOUNT_NOT_MET);
-        }
+        // 6. 更新优惠券使用次数
+        updateCouponUsage(coupon);
 
-        // Check if coupon is applicable to order items
-        if (!isCouponApplicableToOrder(coupon, request)) {
-            throw new CouponRedemptionException(CouponRedemptionException.ErrorCode.COUPON_NOT_APPLICABLE);
-        }
+        // 7. 创建订单
+        Order order = createOrder(request, coupon, discountAmount, finalAmount);
+        orderRepository.save(order);
 
-        // Check inventory availability
-        checkInventoryAvailability(request);
+        // 8. 发送核销成功消息
+        RedeemCouponResponse response = buildSuccessResponse(order, coupon, discountAmount, finalAmount);
+        couponRedemptionProducer.sendRedemptionSuccessMessage(request, response);
+
+        log.info("Coupon redemption successful: orderNo={}, couponCode={}, userId={}, discountAmount={}, finalAmount={}",
+                request.getOrderNo(), request.getCouponCode(), request.getUserId(), discountAmount, finalAmount);
+
+        return response;
     }
 
     /**
-     * Check if coupon is applicable to the order
+     * 校验优惠券
+     * @param coupon 优惠券
+     * @param request 核销请求
+     * @throws CouponRedemptionException 校验失败时抛出
      */
-    private boolean isCouponApplicableToOrder(Coupon coupon, RedeemCouponRequest request) {
-        // If no specific categories or products are defined, coupon is applicable to all
-        if ((coupon.getApplicableCategories() == null || coupon.getApplicableCategories().isEmpty()) &&
-            (coupon.getApplicableProducts() == null || coupon.getApplicableProducts().isEmpty())) {
-            return true;
+    private void validateCoupon(Coupon coupon, RedeemCouponRequest request) throws CouponRedemptionException {
+        // 校验优惠券是否属于当前用户
+        if (!coupon.getUserId().equals(request.getUserId())) {
+            throw new CouponRedemptionException(ERROR_CODE_COUPON_NOT_BELONG_TO_USER, "Coupon does not belong to current user");
         }
 
-        // Check if any order item matches applicable categories
+        // 校验优惠券状态
+        if (!"ACTIVE".equals(coupon.getStatus())) {
+            throw new CouponRedemptionException(ERROR_CODE_COUPON_ALREADY_USED, "Coupon is already used or invalid");
+        }
+
+        // 校验优惠券有效期
+        LocalDateTime now = LocalDateTime.now();
+        if (now.isBefore(coupon.getValidFrom()) || now.isAfter(coupon.getValidTo())) {
+            throw new CouponRedemptionException(ERROR_CODE_COUPON_EXPIRED, "Coupon is expired");
+        }
+
+        // 校验优惠券使用次数
+        if (coupon.getUsedCount() >= coupon.getMaxUsage()) {
+            throw new CouponRedemptionException(ERROR_CODE_COUPON_OUT_OF_USAGE, "Coupon has reached maximum usage limit");
+        }
+
+        // 校验优惠券适用范围
+        if (!isCouponApplicable(coupon, request)) {
+            throw new CouponRedemptionException(ERROR_CODE_COUPON_NOT_APPLICABLE, "Coupon is not applicable to this order");
+        }
+    }
+
+    /**
+     * 校验优惠券是否适用于当前订单
+     * @param coupon 优惠券
+     * @param request 核销请求
+     * @return 是否适用
+     */
+    private boolean isCouponApplicable(Coupon coupon, RedeemCouponRequest request) {
+        // 校验满减条件
+        if (coupon.getMinOrderAmount() != null && request.getTotalAmount().compareTo(coupon.getMinOrderAmount()) < 0) {
+            return false;
+        }
+
+        // 校验适用品类
         if (coupon.getApplicableCategories() != null && !coupon.getApplicableCategories().isEmpty()) {
-            List<Long> applicableCategoryIds = parseIds(coupon.getApplicableCategories());
+            List<Long> applicableCategories = List.of(coupon.getApplicableCategories().split(","))
+                    .stream().map(Long::parseLong).collect(Collectors.toList());
             boolean hasMatchingCategory = request.getOrderItems().stream()
-                    .anyMatch(item -> applicableCategoryIds.contains(item.getCategoryId()));
-            if (hasMatchingCategory) {
-                return true;
+                    .anyMatch(item -> applicableCategories.contains(item.getCategoryId()));
+            if (!hasMatchingCategory) {
+                return false;
             }
         }
 
-        // Check if any order item matches applicable products
+        // 校验适用商品
         if (coupon.getApplicableProducts() != null && !coupon.getApplicableProducts().isEmpty()) {
-            List<Long> applicableProductIds = parseIds(coupon.getApplicableProducts());
+            List<Long> applicableProducts = List.of(coupon.getApplicableProducts().split(","))
+                    .stream().map(Long::parseLong).collect(Collectors.toList());
             boolean hasMatchingProduct = request.getOrderItems().stream()
-                    .anyMatch(item -> applicableProductIds.contains(item.getProductId()));
-            if (hasMatchingProduct) {
-                return true;
+                    .anyMatch(item -> applicableProducts.contains(item.getProductId()));
+            if (!hasMatchingProduct) {
+                return false;
             }
         }
 
-        return false;
+        return true;
     }
 
     /**
-     * Check if inventory is available for all order items
+     * 计算折扣金额
+     * @param coupon 优惠券
+     * @param totalAmount 订单总金额
+     * @return 折扣金额
      */
-    private void checkInventoryAvailability(RedeemCouponRequest request) throws CouponRedemptionException {
-        for (RedeemCouponRequest.OrderItemDto item : request.getOrderItems()) {
-            boolean isAvailable = inventoryService.checkInventoryAvailability(item.getProductId(), item.getQuantity());
-            if (!isAvailable) {
-                throw new CouponRedemptionException(CouponRedemptionException.ErrorCode.INVENTORY_SHORTAGE,
-                        "Insufficient inventory for product: " + item.getProductId());
-            }
+    private BigDecimal calculateDiscountAmount(Coupon coupon, BigDecimal totalAmount) {
+        BigDecimal discountAmount = BigDecimal.ZERO;
+
+        if ("FIXED_AMOUNT".equals(coupon.getCouponType()) && coupon.getDiscountAmount() != null) {
+            discountAmount = coupon.getDiscountAmount();
+        } else if ("PERCENTAGE".equals(coupon.getCouponType()) && coupon.getDiscountPercentage() != null) {
+            discountAmount = totalAmount.multiply(BigDecimal.valueOf(coupon.getDiscountPercentage())).divide(BigDecimal.valueOf(100));
         }
+
+        // 折扣金额不能超过订单总金额
+        return discountAmount.min(totalAmount);
     }
 
     /**
-     * Calculate discount amount based on coupon type
+     * 构建库存扣减请求
+     * @param request 核销请求
+     * @return 库存扣减请求
      */
-    private BigDecimal calculateDiscountAmount(Coupon coupon, RedeemCouponRequest request) {
-        switch (coupon.getType()) {
-            case FLAT_DISCOUNT:
-                return calculateFlatDiscount(coupon, request);
-            case PERCENTAGE_DISCOUNT:
-                return calculatePercentageDiscount(coupon, request);
-            case FREE_SHIPPING:
-                return calculateFreeShippingDiscount(coupon, request);
-            default:
-                return BigDecimal.ZERO;
-        }
-    }
+    private InventoryDeductionRequest buildInventoryDeductionRequest(RedeemCouponRequest request) {
+        List<InventoryDeductionRequest.InventoryItemDto> inventoryItems = request.getOrderItems().stream()
+                .map(item -> InventoryDeductionRequest.InventoryItemDto.builder()
+                        .productId(item.getProductId())
+                        .quantity(item.getQuantity())
+                        .build())
+                .collect(Collectors.toList());
 
-    private BigDecimal calculateFlatDiscount(Coupon coupon, RedeemCouponRequest request) {
-        BigDecimal discount = coupon.getDiscountValue();
-        // Ensure discount doesn't exceed order total
-        if (discount.compareTo(request.getOrderTotalAmount()) > 0) {
-            return request.getOrderTotalAmount();
-        }
-        return discount;
-    }
-
-    private BigDecimal calculatePercentageDiscount(Coupon coupon, RedeemCouponRequest request) {
-        BigDecimal discount = request.getOrderTotalAmount()
-                .multiply(coupon.getDiscountValue())
-                .divide(BigDecimal.valueOf(100));
-        
-        // Apply max discount limit if specified
-        if (coupon.getMaxDiscountAmount() != null && 
-            discount.compareTo(coupon.getMaxDiscountAmount()) > 0) {
-            return coupon.getMaxDiscountAmount();
-        }
-        
-        return discount;
-    }
-
-    private BigDecimal calculateFreeShippingDiscount(Coupon coupon, RedeemCouponRequest request) {
-        // For free shipping coupon, we might need to calculate shipping cost
-        // This is a simplified implementation
-        return BigDecimal.ZERO;
+        return InventoryDeductionRequest.builder()
+                .orderNo(request.getOrderNo())
+                .inventoryItems(inventoryItems)
+                .build();
     }
 
     /**
-     * Create order entity from request
+     * 更新优惠券使用次数
+     * @param coupon 优惠券
      */
-    private Order createOrder(RedeemCouponRequest request, Coupon coupon, 
-                           BigDecimal discountAmount, BigDecimal finalAmount) {
-        Order order = new Order();
-        order.setOrderNumber(request.getOrderNumber());
-        order.setUserId(request.getUserId());
-        order.setTotalAmount(request.getOrderTotalAmount());
-        order.setDiscountAmount(discountAmount);
-        order.setFinalAmount(finalAmount);
-        order.setStatus(Order.OrderStatus.PENDING);
-        order.setOrderDate(LocalDateTime.now());
+    private void updateCouponUsage(Coupon coupon) {
+        coupon.setUsedCount(coupon.getUsedCount() + 1);
+        if (coupon.getUsedCount() >= coupon.getMaxUsage()) {
+            coupon.setStatus("USED");
+        }
+        coupon.setUpdatedAt(LocalDateTime.now());
+        couponRepository.save(coupon);
+    }
 
-        // Create order items
+    /**
+     * 创建订单
+     * @param request 核销请求
+     * @param coupon 优惠券
+     * @param discountAmount 折扣金额
+     * @param finalAmount 最终金额
+     * @return 订单
+     */
+    private Order createOrder(RedeemCouponRequest request, Coupon coupon, BigDecimal discountAmount, BigDecimal finalAmount) {
         List<OrderItem> orderItems = request.getOrderItems().stream()
-                .map(itemDto -> {
-                    OrderItem orderItem = new OrderItem();
-                    orderItem.setOrder(order);
-                    orderItem.setProductId(itemDto.getProductId());
-                    orderItem.setProductName(itemDto.getProductName());
-                    orderItem.setCategoryId(itemDto.getCategoryId());
-                    orderItem.setCategoryName(itemDto.getCategoryName());
-                    orderItem.setQuantity(itemDto.getQuantity());
-                    orderItem.setUnitPrice(itemDto.getUnitPrice());
-                    orderItem.calculateTotalPrice();
-                    return orderItem;
-                })
+                .map(item -> OrderItem.builder()
+                        .orderId(null) // 订单ID将由数据库生成
+                        .productId(item.getProductId())
+                        .productName("Product " + item.getProductId()) // 实际应用中应从商品服务获取
+                        .categoryId(item.getCategoryId())
+                        .categoryName("Category " + item.getCategoryId()) // 实际应用中应从商品服务获取
+                        .quantity(item.getQuantity())
+                        .unitPrice(item.getUnitPrice())
+                        .totalPrice(item.getUnitPrice().multiply(BigDecimal.valueOf(item.getQuantity())))
+                        .build())
                 .collect(Collectors.toList());
-        order.setOrderItems(orderItems);
 
-        // Create order coupon association
-        OrderCoupon orderCoupon = new OrderCoupon();
-        orderCoupon.setOrder(order);
-        orderCoupon.setCoupon(coupon);
-        orderCoupon.setCouponCode(coupon.getCouponCode());
-        orderCoupon.setDiscountAmount(discountAmount);
-        orderCoupon.setCouponType(coupon.getType().name());
-        order.setOrderCoupons(List.of(orderCoupon));
-
-        return order;
+        return Order.builder()
+                .orderNo(request.getOrderNo())
+                .userId(request.getUserId())
+                .totalAmount(request.getTotalAmount())
+                .discountAmount(discountAmount)
+                .finalAmount(finalAmount)
+                .couponId(coupon.getId())
+                .status("PENDING_PAYMENT")
+                .createdAt(LocalDateTime.now())
+                .updatedAt(LocalDateTime.now())
+                .orderItems(orderItems)
+                .build();
     }
 
     /**
-     * Parse comma-separated IDs string to list of Long
+     * 构建成功响应
+     * @param order 订单
+     * @param coupon 优惠券
+     * @param discountAmount 折扣金额
+     * @param finalAmount 最终金额
+     * @return 成功响应
      */
-    private List<Long> parseIds(String idsString) {
-        if (idsString == null || idsString.isEmpty()) {
-            return List.of();
-        }
-        return List.of(idsString.split(","))
-                .stream()
-                .map(String::trim)
-                .map(Long::parseLong)
-                .collect(Collectors.toList());
-    }
-
-    /**
-     * Map error code to response status
-     */
-    private RedeemCouponResponse.RedemptionStatus mapErrorCodeToStatus(CouponRedemptionException.ErrorCode errorCode) {
-        switch (errorCode) {
-            case COUPON_NOT_FOUND:
-            case COUPON_NOT_BELONG_TO_USER:
-                return RedeemCouponResponse.RedemptionStatus.INVALID_COUPON;
-            case COUPON_EXPIRED:
-                return RedeemCouponResponse.RedemptionStatus.EXPIRED;
-            case MIN_ORDER_AMOUNT_NOT_MET:
-                return RedeemCouponResponse.RedemptionStatus.INSUFFICIENT_FUNDS;
-            case INVENTORY_SHORTAGE:
-                return RedeemCouponResponse.RedemptionStatus.INVENTORY_SHORTAGE;
-            default:
-                return RedeemCouponResponse.RedemptionStatus.FAILED;
-        }
+    private RedeemCouponResponse buildSuccessResponse(Order order, Coupon coupon, BigDecimal discountAmount, BigDecimal finalAmount) {
+        return RedeemCouponResponse.builder()
+                .success(true)
+                .message("Coupon redemption successful")
+                .couponId(coupon.getId())
+                .discountAmount(discountAmount)
+                .finalAmount(finalAmount)
+                .orderNo(order.getOrderNo())
+                .build();
     }
 }

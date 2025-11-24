@@ -1,35 +1,26 @@
 package com.example.coupon.application.service;
 
 import com.example.coupon.domain.dto.InventoryDeductionRequest;
-import com.example.coupon.domain.dto.InventoryDeductionRequest.InventoryItemDto;
 import com.example.coupon.domain.entity.Inventory;
-import com.example.coupon.domain.exception.InventoryException;
+import com.example.coupon.domain.exception.CouponRedemptionException;
 import com.example.coupon.infrastructure.repository.InventoryRepository;
-import com.example.coupon.infrastructure.lock.RedisDistributedLock;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.springframework.transaction.annotation.Transactional;
 
-import java.time.LocalDateTime;
-import java.util.ArrayList;
-import java.util.List;
+import java.util.Collections;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 @ExtendWith(MockitoExtension.class)
-class InventoryServiceImplTest {
-
+public class InventoryServiceImplTest {
     @Mock
     private InventoryRepository inventoryRepository;
-
-    @Mock
-    private RedisDistributedLock distributedLock;
 
     @InjectMocks
     private InventoryServiceImpl inventoryService;
@@ -39,165 +30,112 @@ class InventoryServiceImplTest {
 
     @BeforeEach
     void setUp() {
-        // Initialize test data
-        request = createInventoryDeductionRequest();
-        inventory = createInventory();
+        // 初始化测试数据
+        request = InventoryDeductionRequest.builder()
+                .orderNo("ORDER_001")
+                .inventoryItems(Collections.singletonList(
+                        InventoryDeductionRequest.InventoryItemDto.builder()
+                                .productId(1L)
+                                .quantity(2)
+                                .build()
+                ))
+                .build();
+
+        inventory = Inventory.builder()
+                .id(1L)
+                .productId(1L)
+                .totalStock(10)
+                .availableStock(10)
+                .reservedStock(0)
+                .status("ACTIVE")
+                .build();
     }
 
     @Test
-    void testReserveInventory_Success() throws Exception {
-        // Mock dependencies
-        when(distributedLock.acquireLock(anyString())).thenReturn("test-lock-token");
-        when(inventoryRepository.findByProductIdWithLock(anyLong())).thenReturn(Optional.of(inventory));
+    void testDeductInventory_Success() throws CouponRedemptionException {
+        // 模拟依赖
+        when(inventoryRepository.findByProductIdWithLock(1L)).thenReturn(Optional.of(inventory));
 
-        // Execute test
-        assertDoesNotThrow(() -> inventoryService.reserveInventory(request));
+        // 执行测试
+        inventoryService.deductInventory(request);
 
-        // Verify results
-        assertEquals(95, inventory.getAvailableQuantity());
-        assertEquals(5, inventory.getReservedQuantity());
-        verify(inventoryRepository).save(inventory);
+        // 验证结果
+        assertEquals(8, inventory.getAvailableStock());
+        assertEquals(2, inventory.getReservedStock());
+
+        // 验证依赖调用
+        verify(inventoryRepository, times(1)).findByProductIdWithLock(1L);
+        verify(inventoryRepository, times(1)).save(inventory);
     }
 
     @Test
-    void testReserveInventory_InsufficientStock() throws Exception {
-        // Create inventory with insufficient stock
-        Inventory insufficientInventory = createInventory();
-        insufficientInventory.setAvailableQuantity(3);
+    void testDeductInventory_InventoryNotFound() {
+        // 模拟依赖
+        when(inventoryRepository.findByProductIdWithLock(1L)).thenReturn(Optional.empty());
 
-        // Mock dependencies
-        when(distributedLock.acquireLock(anyString())).thenReturn("test-lock-token");
-        when(inventoryRepository.findByProductIdWithLock(anyLong())).thenReturn(Optional.of(insufficientInventory));
+        // 执行测试并验证结果
+        CouponRedemptionException exception = assertThrows(CouponRedemptionException.class,
+                () -> inventoryService.deductInventory(request));
 
-        // Execute test - should throw exception
-        InventoryException exception = assertThrows(InventoryException.class,
-                () -> inventoryService.reserveInventory(request));
+        assertEquals("INVENTORY_NOT_FOUND", exception.getErrorCode());
+        assertEquals("Inventory not found for product: 1", exception.getErrorMessage());
 
-        assertEquals(InventoryException.ErrorCode.INSUFFICIENT_INVENTORY, exception.getErrorCode());
+        // 验证依赖调用
+        verify(inventoryRepository, times(1)).findByProductIdWithLock(1L);
+        verify(inventoryRepository, never()).save(any(Inventory.class));
     }
 
     @Test
-    void testReserveInventory_InventoryNotFound() throws Exception {
-        // Mock dependencies
-        when(distributedLock.acquireLock(anyString())).thenReturn("test-lock-token");
-        when(inventoryRepository.findByProductIdWithLock(anyLong())).thenReturn(Optional.empty());
+    void testDeductInventory_InsufficientInventory() {
+        // 修改库存数量为不足
+        inventory.setAvailableStock(1);
 
-        // Execute test - should throw exception
-        InventoryException exception = assertThrows(InventoryException.class,
-                () -> inventoryService.reserveInventory(request));
+        // 模拟依赖
+        when(inventoryRepository.findByProductIdWithLock(1L)).thenReturn(Optional.of(inventory));
 
-        assertEquals(InventoryException.ErrorCode.INVENTORY_NOT_FOUND, exception.getErrorCode());
+        // 执行测试并验证结果
+        CouponRedemptionException exception = assertThrows(CouponRedemptionException.class,
+                () -> inventoryService.deductInventory(request));
+
+        assertEquals("INVENTORY_INSUFFICIENT", exception.getErrorCode());
+        assertEquals("Insufficient inventory for product: 1, available: 1, required: 2", exception.getErrorMessage());
+
+        // 验证依赖调用
+        verify(inventoryRepository, times(1)).findByProductIdWithLock(1L);
+        verify(inventoryRepository, never()).save(any(Inventory.class));
     }
 
     @Test
-    void testReserveInventory_DistributedLockFailed() throws Exception {
-        // Mock dependencies
-        when(distributedLock.acquireLock(anyString())).thenReturn(null);
+    void testRestoreInventory_Success() {
+        // 初始化库存为已扣减状态
+        inventory.setAvailableStock(8);
+        inventory.setReservedStock(2);
 
-        // Execute test - should throw exception
-        InventoryException exception = assertThrows(InventoryException.class,
-                () -> inventoryService.reserveInventory(request));
+        // 模拟依赖
+        when(inventoryRepository.findByProductIdIn(Collections.singletonList(1L))).thenReturn(Collections.singletonList(inventory));
 
-        assertEquals(InventoryException.ErrorCode.LOCK_ACQUISITION_FAILED, exception.getErrorCode());
+        // 执行测试
+        inventoryService.restoreInventory(request);
+
+        // 验证结果
+        assertEquals(10, inventory.getAvailableStock());
+        assertEquals(0, inventory.getReservedStock());
+
+        // 验证依赖调用
+        verify(inventoryRepository, times(1)).findByProductIdIn(Collections.singletonList(1L));
+        verify(inventoryRepository, times(1)).save(inventory);
     }
 
     @Test
-    void testConfirmInventoryDeduction_Success() throws Exception {
-        // Mock dependencies
-        when(distributedLock.acquireLock(anyString())).thenReturn("test-lock-token");
-        when(inventoryRepository.findByProductIdWithLock(anyLong())).thenReturn(Optional.of(inventory));
+    void testRestoreInventory_InventoryNotFound() {
+        // 模拟依赖
+        when(inventoryRepository.findByProductIdIn(Collections.singletonList(1L))).thenReturn(Collections.emptyList());
 
-        // Execute test
-        assertDoesNotThrow(() -> inventoryService.confirmInventoryDeduction(request));
+        // 执行测试（应该不会抛出异常）
+        assertDoesNotThrow(() -> inventoryService.restoreInventory(request));
 
-        // Verify results
-        assertEquals(95, inventory.getAvailableQuantity());
-        assertEquals(0, inventory.getReservedQuantity());
-        assertEquals(5, inventory.getSoldQuantity());
-        verify(inventoryRepository).save(inventory);
-    }
-
-    @Test
-    void testCancelInventoryReservation_Success() throws Exception {
-        // Create inventory with reserved quantity
-        Inventory inventoryWithReservation = createInventory();
-        inventoryWithReservation.setAvailableQuantity(95);
-        inventoryWithReservation.setReservedQuantity(5);
-
-        // Mock dependencies
-        when(distributedLock.acquireLock(anyString())).thenReturn("test-lock-token");
-        when(inventoryRepository.findByProductIdWithLock(anyLong())).thenReturn(Optional.of(inventoryWithReservation));
-
-        // Execute test
-        assertDoesNotThrow(() -> inventoryService.cancelInventoryReservation(request));
-
-        // Verify results
-        assertEquals(100, inventoryWithReservation.getAvailableQuantity());
-        assertEquals(0, inventoryWithReservation.getReservedQuantity());
-        verify(inventoryRepository).save(inventoryWithReservation);
-    }
-
-    @Test
-    void testCheckInventoryAvailability_Success() {
-        // Mock dependencies
-        when(inventoryRepository.findByProductId(anyLong())).thenReturn(Optional.of(inventory));
-
-        // Execute test
-        boolean isAvailable = inventoryService.checkInventoryAvailability(101L, 3);
-
-        // Verify results
-        assertTrue(isAvailable);
-    }
-
-    @Test
-    void testCheckInventoryAvailability_Insufficient() {
-        // Mock dependencies
-        when(inventoryRepository.findByProductId(anyLong())).thenReturn(Optional.of(inventory));
-
-        // Execute test
-        boolean isAvailable = inventoryService.checkInventoryAvailability(101L, 15);
-
-        // Verify results
-        assertFalse(isAvailable);
-    }
-
-    @Test
-    void testCheckInventoryAvailability_NotFound() {
-        // Mock dependencies
-        when(inventoryRepository.findByProductId(anyLong())).thenReturn(Optional.empty());
-
-        // Execute test
-        boolean isAvailable = inventoryService.checkInventoryAvailability(999L, 10);
-
-        // Verify results
-        assertFalse(isAvailable);
-    }
-
-    // Helper methods to create test data
-    private InventoryDeductionRequest createInventoryDeductionRequest() {
-        InventoryDeductionRequest request = new InventoryDeductionRequest();
-        request.setOrderNumber("ORDER-2023-001");
-
-        List<InventoryItemDto> items = new ArrayList<>();
-        InventoryItemDto item = new InventoryItemDto();
-        item.setProductId(101L);
-        item.setReservedQuantity(5);
-        items.add(item);
-
-        request.setItems(items);
-        return request;
-    }
-
-    private Inventory createInventory() {
-        Inventory inventory = new Inventory();
-        inventory.setId(1L);
-        inventory.setProductId(101L);
-        inventory.setProductName("Test Product");
-        inventory.setTotalQuantity(100);
-        inventory.setAvailableQuantity(100);
-        inventory.setReservedQuantity(0);
-        inventory.setSoldQuantity(0);
-        inventory.setStatus(Inventory.InventoryStatus.AVAILABLE);
-        return inventory;
+        // 验证依赖调用
+        verify(inventoryRepository, times(1)).findByProductIdIn(Collections.singletonList(1L));
+        verify(inventoryRepository, never()).save(any(Inventory.class));
     }
 }

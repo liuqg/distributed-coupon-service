@@ -1,144 +1,86 @@
 package com.example.coupon.infrastructure.mq;
 
+import com.example.coupon.domain.dto.RedeemCouponRequest;
 import com.example.coupon.domain.dto.RedeemCouponResponse;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
-import org.springframework.amqp.core.MessagePostProcessor;
 import org.springframework.stereotype.Component;
-import lombok.RequiredArgsConstructor;
-import java.time.LocalDateTime;
-import java.util.UUID;
 
+@Slf4j
 @Component
-@RequiredArgsConstructor
 public class CouponRedemptionProducer {
-
     private final RabbitTemplate rabbitTemplate;
 
-    /**
-     * Send coupon redemption success message
-     * @param orderNumber Order number
-     * @param couponCode Coupon code
-     * @param userId User ID
-     * @param discountAmount Discount amount
-     * @param finalAmount Final order amount
-     */
-    public void sendRedemptionSuccessMessage(
-            String orderNumber,
-            String couponCode,
-            Long userId,
-            Double discountAmount,
-            Double finalAmount) {
-
-        RedemptionSuccessMessage message = new RedemptionSuccessMessage();
-        message.setMessageId(UUID.randomUUID().toString());
-        message.setOrderNumber(orderNumber);
-        message.setCouponCode(couponCode);
-        message.setUserId(userId);
-        message.setDiscountAmount(discountAmount);
-        message.setFinalAmount(finalAmount);
-        message.setRedemptionTime(LocalDateTime.now());
-        message.setTimestamp(System.currentTimeMillis());
-
-        rabbitTemplate.convertAndSend(
-                RabbitMQConfig.COUPON_EXCHANGE,
-                RabbitMQConfig.COUPON_REDEMPTION_ROUTING_KEY,
-                message,
-                messagePostProcessor(message.getMessageId())
-        );
+    public CouponRedemptionProducer(RabbitTemplate rabbitTemplate) {
+        this.rabbitTemplate = rabbitTemplate;
     }
 
     /**
-     * Send coupon redemption failed message
-     * @param orderNumber Order number
-     * @param couponCode Coupon code
-     * @param userId User ID
-     * @param errorMessage Error message
+     * 发送优惠券核销成功消息
+     * @param request 核销请求
+     * @param response 核销响应
      */
-    public void sendRedemptionFailedMessage(
-            String orderNumber,
-            String couponCode,
-            Long userId,
-            String errorMessage) {
+    public void sendRedemptionSuccessMessage(RedeemCouponRequest request, RedeemCouponResponse response) {
+        try {
+            // 创建消息体
+            RedemptionSuccessMessage message = RedemptionSuccessMessage.builder()
+                    .userId(request.getUserId())
+                    .couponCode(request.getCouponCode())
+                    .couponId(response.getCouponId())
+                    .orderNo(request.getOrderNo())
+                    .discountAmount(response.getDiscountAmount())
+                    .finalAmount(response.getFinalAmount())
+                    .build();
 
-        RedemptionFailedMessage message = new RedemptionFailedMessage();
-        message.setMessageId(UUID.randomUUID().toString());
-        message.setOrderNumber(orderNumber);
-        message.setCouponCode(couponCode);
-        message.setUserId(userId);
-        message.setErrorMessage(errorMessage);
-        message.setTimestamp(System.currentTimeMillis());
+            // 发送消息
+            rabbitTemplate.convertAndSend(
+                    RabbitMQConfig.COUPON_REDEMPTION_EXCHANGE,
+                    RabbitMQConfig.COUPON_REDEMPTION_ROUTING_KEY,
+                    message
+            );
 
-        rabbitTemplate.convertAndSend(
-                RabbitMQConfig.COUPON_EXCHANGE,
-                RabbitMQConfig.COUPON_REDEMPTION_FAILED_ROUTING_KEY,
-                message,
-                messagePostProcessor(message.getMessageId())
-        );
+            log.info("Successfully sent coupon redemption message: orderNo={}, couponCode={}, userId={}",
+                    request.getOrderNo(), request.getCouponCode(), request.getUserId());
+        } catch (Exception e) {
+            log.error("Failed to send coupon redemption message: orderNo={}, couponCode={}, userId={}, error={}",
+                    request.getOrderNo(), request.getCouponCode(), request.getUserId(), e.getMessage(), e);
+        }
     }
 
-    /**
-     * Create message post processor for setting correlation ID
-     * @param messageId Message ID
-     * @return Message post processor
-     */
-    private MessagePostProcessor messagePostProcessor(String messageId) {
-        return message -> {
-            message.getMessageProperties().setCorrelationId(messageId);
-            message.getMessageProperties().setDeliveryMode(MessageDeliveryMode.PERSISTENT);
-            return message;
-        };
-    }
-
-    // Message DTOs
+    // 消息体类
     public static class RedemptionSuccessMessage {
-        private String messageId;
-        private String orderNumber;
-        private String couponCode;
         private Long userId;
-        private Double discountAmount;
-        private Double finalAmount;
-        private LocalDateTime redemptionTime;
-        private Long timestamp;
+        private String couponCode;
+        private Long couponId;
+        private String orderNo;
+        private java.math.BigDecimal discountAmount;
+        private java.math.BigDecimal finalAmount;
 
         // Getters and Setters
-        public String getMessageId() { return messageId; }
-        public void setMessageId(String messageId) { this.messageId = messageId; }
-        public String getOrderNumber() { return orderNumber; }
-        public void setOrderNumber(String orderNumber) { this.orderNumber = orderNumber; }
-        public String getCouponCode() { return couponCode; }
-        public void setCouponCode(String couponCode) { this.couponCode = couponCode; }
         public Long getUserId() { return userId; }
         public void setUserId(Long userId) { this.userId = userId; }
-        public Double getDiscountAmount() { return discountAmount; }
-        public void setDiscountAmount(Double discountAmount) { this.discountAmount = discountAmount; }
-        public Double getFinalAmount() { return finalAmount; }
-        public void setFinalAmount(Double finalAmount) { this.finalAmount = finalAmount; }
-        public LocalDateTime getRedemptionTime() { return redemptionTime; }
-        public void setRedemptionTime(LocalDateTime redemptionTime) { this.redemptionTime = redemptionTime; }
-        public Long getTimestamp() { return timestamp; }
-        public void setTimestamp(Long timestamp) { this.timestamp = timestamp; }
-    }
-
-    public static class RedemptionFailedMessage {
-        private String messageId;
-        private String orderNumber;
-        private String couponCode;
-        private Long userId;
-        private String errorMessage;
-        private Long timestamp;
-
-        // Getters and Setters
-        public String getMessageId() { return messageId; }
-        public void setMessageId(String messageId) { this.messageId = messageId; }
-        public String getOrderNumber() { return orderNumber; }
-        public void setOrderNumber(String orderNumber) { this.orderNumber = orderNumber; }
         public String getCouponCode() { return couponCode; }
         public void setCouponCode(String couponCode) { this.couponCode = couponCode; }
-        public Long getUserId() { return userId; }
-        public void setUserId(Long userId) { this.userId = userId; }
-        public String getErrorMessage() { return errorMessage; }
-        public void setErrorMessage(String errorMessage) { this.errorMessage = errorMessage; }
-        public Long getTimestamp() { return timestamp; }
-        public void setTimestamp(Long timestamp) { this.timestamp = timestamp; }
+        public Long getCouponId() { return couponId; }
+        public void setCouponId(Long couponId) { this.couponId = couponId; }
+        public String getOrderNo() { return orderNo; }
+        public void setOrderNo(String orderNo) { this.orderNo = orderNo; }
+        public java.math.BigDecimal getDiscountAmount() { return discountAmount; }
+        public void setDiscountAmount(java.math.BigDecimal discountAmount) { this.discountAmount = discountAmount; }
+        public java.math.BigDecimal getFinalAmount() { return finalAmount; }
+        public void setFinalAmount(java.math.BigDecimal finalAmount) { this.finalAmount = finalAmount; }
+
+        // Builder
+        public static Builder builder() { return new Builder(); }
+        public static class Builder {
+            private final RedemptionSuccessMessage message = new RedemptionSuccessMessage();
+            public Builder userId(Long userId) { message.setUserId(userId); return this; }
+            public Builder couponCode(String couponCode) { message.setCouponCode(couponCode); return this; }
+            public Builder couponId(Long couponId) { message.setCouponId(couponId); return this; }
+            public Builder orderNo(String orderNo) { message.setOrderNo(orderNo); return this; }
+            public Builder discountAmount(java.math.BigDecimal discountAmount) { message.setDiscountAmount(discountAmount); return this; }
+            public Builder finalAmount(java.math.BigDecimal finalAmount) { message.setFinalAmount(finalAmount); return this; }
+            public RedemptionSuccessMessage build() { return message; }
+        }
     }
 }

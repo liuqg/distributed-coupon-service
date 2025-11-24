@@ -2,207 +2,118 @@ package com.example.coupon.application.service;
 
 import com.example.coupon.domain.dto.InventoryDeductionRequest;
 import com.example.coupon.domain.entity.Inventory;
-import com.example.coupon.domain.exception.InventoryException;
+import com.example.coupon.domain.exception.CouponRedemptionException;
 import com.example.coupon.domain.service.InventoryService;
 import com.example.coupon.infrastructure.repository.InventoryRepository;
-import com.example.coupon.infrastructure.lock.RedisDistributedLock;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
-import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
+
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
 
-@Service
-@RequiredArgsConstructor
 @Slf4j
+@Service
 public class InventoryServiceImpl implements InventoryService {
+    private static final String ERROR_CODE_INVENTORY_NOT_FOUND = "INVENTORY_NOT_FOUND";
+    private static final String ERROR_CODE_INVENTORY_INSUFFICIENT = "INVENTORY_INSUFFICIENT";
 
     private final InventoryRepository inventoryRepository;
-    private final RedisDistributedLock distributedLock;
+
+    public InventoryServiceImpl(InventoryRepository inventoryRepository) {
+        this.inventoryRepository = inventoryRepository;
+    }
 
     @Override
     @Transactional(rollbackFor = Exception.class)
-    public void reserveInventory(InventoryDeductionRequest request) throws InventoryException {
-        log.info("Reserving inventory for order: {}", request.getOrderNumber());
+    public void deductInventory(InventoryDeductionRequest request) throws CouponRedemptionException {
+        log.info("Start deducting inventory for order: orderNo={}", request.getOrderNo());
 
-        // Group items by product ID to handle duplicates
-        Map<Long, Integer> productQuantityMap = request.getItems().stream()
-                .collect(Collectors.groupingBy(
-                        InventoryDeductionRequest.InventoryItemDto::getProductId,
-                        Collectors.summingInt(InventoryDeductionRequest.InventoryItemDto::getQuantity)
-                ));
+        // 获取所有需要扣减的商品ID
+        List<Long> productIds = request.getInventoryItems().stream()
+                .map(InventoryDeductionRequest.InventoryItemDto::getProductId)
+                .distinct()
+                .collect(Collectors.toList());
 
-        List<Long> productIds = productQuantityMap.keySet().stream().toList();
-        
-        // Acquire distributed locks for all products to prevent race conditions
-        Map<Long, String> lockTokens = acquireProductLocks(productIds, request.getOrderNumber());
+        // 查询库存（加悲观锁）
+        List<Inventory> inventories = productIds.stream()
+                .map(productId -> inventoryRepository.findByProductIdWithLock(productId)
+                        .orElseThrow(() -> new CouponRedemptionException(
+                                ERROR_CODE_INVENTORY_NOT_FOUND,
+                                String.format("Inventory not found for product: %d", productId))))
+                .collect(Collectors.toList());
+
+        // 将库存按商品ID分组
+        Map<Long, Inventory> inventoryMap = inventories.stream()
+                .collect(Collectors.toMap(Inventory::getProductId, inventory -> inventory));
+
+        // 校验库存是否充足
+        for (InventoryDeductionRequest.InventoryItemDto item : request.getInventoryItems()) {
+            Inventory inventory = inventoryMap.get(item.getProductId());
+            if (inventory == null) {
+                throw new CouponRedemptionException(
+                        ERROR_CODE_INVENTORY_NOT_FOUND,
+                        String.format("Inventory not found for product: %d", item.getProductId()));
+            }
+
+            if (inventory.getAvailableStock() < item.getQuantity()) {
+                throw new CouponRedemptionException(
+                        ERROR_CODE_INVENTORY_INSUFFICIENT,
+                        String.format("Insufficient inventory for product: %d, available: %d, required: %d",
+                                item.getProductId(), inventory.getAvailableStock(), item.getQuantity()));
+            }
+        }
+
+        // 扣减库存
+        for (InventoryDeductionRequest.InventoryItemDto item : request.getInventoryItems()) {
+            Inventory inventory = inventoryMap.get(item.getProductId());
+            if (inventory != null) {
+                inventory.setAvailableStock(inventory.getAvailableStock() - item.getQuantity());
+                inventory.setReservedStock(inventory.getReservedStock() + item.getQuantity());
+                inventoryRepository.save(inventory);
+                log.info("Deducted inventory for product: productId={}, quantity={}, availableStock={}, reservedStock={}",
+                        item.getProductId(), item.getQuantity(), inventory.getAvailableStock(), inventory.getReservedStock());
+            }
+        }
+
+        log.info("Inventory deduction completed for order: orderNo={}", request.getOrderNo());
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public void restoreInventory(InventoryDeductionRequest request) {
+        log.info("Start restoring inventory for order: orderNo={}", request.getOrderNo());
 
         try {
-            // Get inventory with pessimistic lock
-            List<Inventory> inventories = inventoryRepository.findByProductIdInWithLock(productIds);
+            // 获取所有需要恢复的商品ID
+            List<Long> productIds = request.getInventoryItems().stream()
+                    .map(InventoryDeductionRequest.InventoryItemDto::getProductId)
+                    .distinct()
+                    .collect(Collectors.toList());
 
-            // Check if all inventories exist
+            // 查询库存
+            List<Inventory> inventories = inventoryRepository.findByProductIdIn(productIds);
+
+            // 将库存按商品ID分组
             Map<Long, Inventory> inventoryMap = inventories.stream()
                     .collect(Collectors.toMap(Inventory::getProductId, inventory -> inventory));
 
-            for (Long productId : productIds) {
-                if (!inventoryMap.containsKey(productId)) {
-                    throw new InventoryException(InventoryException.ErrorCode.INVENTORY_NOT_FOUND,
-                            "Inventory not found for product: " + productId);
+            // 恢复库存
+            for (InventoryDeductionRequest.InventoryItemDto item : request.getInventoryItems()) {
+                Inventory inventory = inventoryMap.get(item.getProductId());
+                if (inventory != null) {
+                    inventory.setAvailableStock(inventory.getAvailableStock() + item.getQuantity());
+                    inventory.setReservedStock(inventory.getReservedStock() - item.getQuantity());
+                    inventoryRepository.save(inventory);
+                    log.info("Restored inventory for product: productId={}, quantity={}, availableStock={}, reservedStock={}",
+                            item.getProductId(), item.getQuantity(), inventory.getAvailableStock(), inventory.getReservedStock());
                 }
             }
 
-            // Validate and reserve inventory
-            for (Map.Entry<Long, Integer> entry : productQuantityMap.entrySet()) {
-                Long productId = entry.getKey();
-                Integer quantity = entry.getValue();
-                Inventory inventory = inventoryMap.get(productId);
-
-                if (!inventory.hasSufficientQuantity(quantity)) {
-                    throw new InventoryException(InventoryException.ErrorCode.INSUFFICIENT_INVENTORY,
-                            "Insufficient inventory for product: " + productId + 
-                            ", available: " + inventory.getAvailableQuantity() + 
-                            ", requested: " + quantity);
-                }
-
-                inventory.reserveQuantity(quantity);
-                log.debug("Reserved {} units for product {}: available={}, reserved={}",
-                        quantity, productId, inventory.getAvailableQuantity(), inventory.getReservedQuantity());
-            }
-
-            // Save all inventory changes
-            inventoryRepository.saveAll(inventories);
-            log.info("Successfully reserved inventory for order: {}", request.getOrderNumber());
-
-        } finally {
-            // Release all acquired locks
-            releaseProductLocks(productIds, lockTokens, request.getOrderNumber());
-        }
-    }
-
-    @Override
-    @Transactional(rollbackFor = Exception.class)
-    public void confirmInventoryDeduction(InventoryDeductionRequest request) throws InventoryException {
-        log.info("Confirming inventory deduction for order: {}", request.getOrderNumber());
-
-        // Group items by product ID
-        Map<Long, Integer> productQuantityMap = request.getItems().stream()
-                .collect(Collectors.groupingBy(
-                        InventoryDeductionRequest.InventoryItemDto::getProductId,
-                        Collectors.summingInt(InventoryDeductionRequest.InventoryItemDto::getQuantity)
-                ));
-
-        List<Inventory> inventories = inventoryRepository.findByProductIdIn(productQuantityMap.keySet());
-        Map<Long, Inventory> inventoryMap = inventories.stream()
-                .collect(Collectors.toMap(Inventory::getProductId, inventory -> inventory));
-
-        for (Map.Entry<Long, Integer> entry : productQuantityMap.entrySet()) {
-            Long productId = entry.getKey();
-            Integer quantity = entry.getValue();
-            Inventory inventory = inventoryMap.get(productId);
-
-            if (inventory == null) {
-                throw new InventoryException(InventoryException.ErrorCode.INVENTORY_NOT_FOUND,
-                        "Inventory not found for product: " + productId);
-            }
-
-            inventory.confirmReservation(quantity);
-            log.debug("Confirmed deduction of {} units for product {}: total={}, reserved={}",
-                    quantity, productId, inventory.getTotalQuantity(), inventory.getReservedQuantity());
-        }
-
-        inventoryRepository.saveAll(inventories);
-        log.info("Successfully confirmed inventory deduction for order: {}", request.getOrderNumber());
-    }
-
-    @Override
-    @Transactional(rollbackFor = Exception.class)
-    public void cancelInventoryReservation(InventoryDeductionRequest request) throws InventoryException {
-        log.info("Canceling inventory reservation for order: {}", request.getOrderNumber());
-
-        // Group items by product ID
-        Map<Long, Integer> productQuantityMap = request.getItems().stream()
-                .collect(Collectors.groupingBy(
-                        InventoryDeductionRequest.InventoryItemDto::getProductId,
-                        Collectors.summingInt(InventoryDeductionRequest.InventoryItemDto::getQuantity)
-                ));
-
-        List<Inventory> inventories = inventoryRepository.findByProductIdIn(productQuantityMap.keySet());
-        Map<Long, Inventory> inventoryMap = inventories.stream()
-                .collect(Collectors.toMap(Inventory::getProductId, inventory -> inventory));
-
-        for (Map.Entry<Long, Integer> entry : productQuantityMap.entrySet()) {
-            Long productId = entry.getKey();
-            Integer quantity = entry.getValue();
-            Inventory inventory = inventoryMap.get(productId);
-
-            if (inventory == null) {
-                throw new InventoryException(InventoryException.ErrorCode.INVENTORY_NOT_FOUND,
-                        "Inventory not found for product: " + productId);
-            }
-
-            inventory.cancelReservation(quantity);
-            log.debug("Canceled reservation of {} units for product {}: available={}, reserved={}",
-                    quantity, productId, inventory.getAvailableQuantity(), inventory.getReservedQuantity());
-        }
-
-        inventoryRepository.saveAll(inventories);
-        log.info("Successfully canceled inventory reservation for order: {}", request.getOrderNumber());
-    }
-
-    @Override
-    public boolean checkInventoryAvailability(Long productId, Integer quantity) {
-        try {
-            Inventory inventory = inventoryRepository.findByProductId(productId)
-                    .orElse(null);
-            return inventory != null && inventory.hasSufficientQuantity(quantity);
+            log.info("Inventory restoration completed for order: orderNo={}", request.getOrderNo());
         } catch (Exception e) {
-            log.error("Error checking inventory availability for product {}: {}", productId, e.getMessage());
-            return false;
-        }
-    }
-
-    /**
-     * Acquire distributed locks for all products in the request
-     */
-    private Map<Long, String> acquireProductLocks(List<Long> productIds, String orderNumber) throws InventoryException {
-        Map<Long, String> lockTokens = new java.util.HashMap<>();
-
-        for (Long productId : productIds) {
-            String lockName = "inventory:reserve:" + productId;
-            String lockToken = distributedLock.acquireLock(lockName);
-
-            if (lockToken == null) {
-                // Release already acquired locks
-                releaseProductLocks(lockTokens.keySet().stream().toList(), lockTokens, orderNumber);
-                throw new InventoryException(InventoryException.ErrorCode.DISTRIBUTED_LOCK_FAILED,
-                        "Failed to acquire lock for product: " + productId);
-            }
-
-            lockTokens.put(productId, lockToken);
-            log.debug("Acquired lock for product {}: {}", productId, lockToken);
-        }
-
-        return lockTokens;
-    }
-
-    /**
-     * Release distributed locks for all products
-     */
-    private void releaseProductLocks(List<Long> productIds, Map<Long, String> lockTokens, String orderNumber) {
-        for (Long productId : productIds) {
-            String lockToken = lockTokens.get(productId);
-            if (lockToken != null) {
-                String lockName = "inventory:reserve:" + productId;
-                boolean released = distributedLock.releaseLock(lockName, lockToken);
-                if (released) {
-                    log.debug("Released lock for product {}: {}", productId, lockToken);
-                } else {
-                    log.error("Failed to release lock for product {}: {}", productId, lockToken);
-                }
-            }
+            log.error("Failed to restore inventory for order: orderNo={}, error={}", request.getOrderNo(), e.getMessage(), e);
         }
     }
 }

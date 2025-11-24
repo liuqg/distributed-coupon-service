@@ -1,41 +1,39 @@
 package com.example.coupon.domain.entity;
 
 import jakarta.persistence.*;
-import lombok.Getter;
-import lombok.Setter;
+import lombok.AllArgsConstructor;
+import lombok.Builder;
+import lombok.Data;
+import lombok.NoArgsConstructor;
 
-@Getter
-@Setter
+import java.time.LocalDateTime;
+
+@Data
+@Builder
+@NoArgsConstructor
+@AllArgsConstructor
 @Entity
-@Table(name = "user")
-public class User extends BaseEntity {
+@Table(name = "users")
+public class User {
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
 
-    public enum UserStatus {
-        ACTIVE, INACTIVE, BANNED, SUSPENDED
-    }
-
-    @Column(name = "username", nullable = false, unique = true, length = 64)
+    @Column(name = "username", nullable = false, unique = true)
     private String username;
 
-    @Column(name = "email", nullable = false, unique = true, length = 128)
+    @Column(name = "email", nullable = false, unique = true)
     private String email;
 
-    @Column(name = "phone", length = 32)
+    @Column(name = "phone")
     private String phone;
 
-    @Enumerated(EnumType.STRING)
     @Column(name = "status", nullable = false)
-    private UserStatus status;
+    private String status;
 
-    @Column(name = "credit_score")
-    private Integer creditScore;
+    @Column(name = "created_at", nullable = false)
+    private LocalDateTime createdAt;
 
-    // Business methods
-    public boolean isActive() {
-        return status == UserStatus.ACTIVE;
-    }
-
-    public boolean canUseCoupons() {
-        return isActive() && creditScore != null && creditScore >= 500;
-    }
+    @Column(name = "updated_at", nullable = false)
+    private LocalDateTime updatedAt;
 }

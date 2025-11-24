@@ -1,63 +1,53 @@
 package com.example.coupon.domain.entity;
 
 import jakarta.persistence.*;
-import lombok.Getter;
-import lombok.Setter;
+import lombok.AllArgsConstructor;
+import lombok.Builder;
+import lombok.Data;
+import lombok.NoArgsConstructor;
+
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.List;
 
-@Getter
-@Setter
+@Data
+@Builder
+@NoArgsConstructor
+@AllArgsConstructor
 @Entity
 @Table(name = "orders")
-public class Order extends BaseEntity {
+public class Order {
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
 
-    public enum OrderStatus {
-        PENDING, CONFIRMED, PAID, SHIPPED, DELIVERED, CANCELLED
-    }
-
-    @Column(name = "order_number", nullable = false, unique = true, length = 64)
-    private String orderNumber;
+    @Column(name = "order_no", nullable = false, unique = true)
+    private String orderNo;
 
     @Column(name = "user_id", nullable = false)
     private Long userId;
 
-    @Column(name = "total_amount", nullable = false, precision = 10, scale = 2)
+    @Column(name = "total_amount", nullable = false)
     private BigDecimal totalAmount;
 
-    @Column(name = "discount_amount", nullable = false, precision = 10, scale = 2)
+    @Column(name = "discount_amount", nullable = false)
     private BigDecimal discountAmount;
 
-    @Column(name = "final_amount", nullable = false, precision = 10, scale = 2)
+    @Column(name = "final_amount", nullable = false)
     private BigDecimal finalAmount;
 
-    @Enumerated(EnumType.STRING)
+    @Column(name = "coupon_id")
+    private Long couponId;
+
     @Column(name = "status", nullable = false)
-    private OrderStatus status;
+    private String status;
 
-    @Column(name = "order_date", nullable = false)
-    private LocalDateTime orderDate;
+    @Column(name = "created_at", nullable = false)
+    private LocalDateTime createdAt;
 
-    @Column(name = "shipping_address", length = 512)
-    private String shippingAddress;
+    @Column(name = "updated_at", nullable = false)
+    private LocalDateTime updatedAt;
 
     @OneToMany(mappedBy = "order", cascade = CascadeType.ALL, fetch = FetchType.LAZY)
     private List<OrderItem> orderItems;
-
-    @OneToMany(mappedBy = "order", cascade = CascadeType.ALL, fetch = FetchType.LAZY)
-    private List<OrderCoupon> orderCoupons;
-
-    // Business methods
-    public void calculateFinalAmount() {
-        this.finalAmount = totalAmount.subtract(discountAmount);
-        if (this.finalAmount.compareTo(BigDecimal.ZERO) < 0) {
-            this.finalAmount = BigDecimal.ZERO;
-        }
-    }
-
-    public void applyDiscount(BigDecimal discount) {
-        this.discountAmount = discountAmount.add(discount);
-        calculateFinalAmount();
-    }
 }

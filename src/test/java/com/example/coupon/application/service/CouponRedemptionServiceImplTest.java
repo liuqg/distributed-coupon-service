@@ -4,53 +4,48 @@ import com.example.coupon.domain.dto.RedeemCouponRequest;
 import com.example.coupon.domain.dto.RedeemCouponResponse;
 import com.example.coupon.domain.dto.InventoryDeductionRequest;
 import com.example.coupon.domain.entity.Coupon;
-import com.example.coupon.domain.entity.Order;
 import com.example.coupon.domain.entity.User;
+import com.example.coupon.domain.entity.Order;
 import com.example.coupon.domain.exception.CouponRedemptionException;
-import com.example.coupon.domain.exception.InventoryException;
-import com.example.coupon.infrastructure.repository.CouponRepository;
-import com.example.coupon.infrastructure.repository.OrderRepository;
-import com.example.coupon.infrastructure.repository.UserRepository;
 import com.example.coupon.infrastructure.lock.RedisDistributedLock;
 import com.example.coupon.infrastructure.mq.CouponRedemptionProducer;
-import com.example.coupon.infrastructure.mq.CouponRedemptionProducer.RedemptionSuccessMessage;
+import com.example.coupon.infrastructure.repository.CouponRepository;
+import com.example.coupon.infrastructure.repository.UserRepository;
+import com.example.coupon.infrastructure.repository.OrderRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
-import java.util.ArrayList;
-import java.util.List;
+import java.util.Collections;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 @ExtendWith(MockitoExtension.class)
-class CouponRedemptionServiceImplTest {
-
+public class CouponRedemptionServiceImplTest {
     @Mock
     private CouponRepository couponRepository;
-
-    @Mock
-    private OrderRepository orderRepository;
 
     @Mock
     private UserRepository userRepository;
 
     @Mock
+    private OrderRepository orderRepository;
+
+    @Mock
     private InventoryService inventoryService;
 
     @Mock
-    private RedisDistributedLock distributedLock;
+    private RedisDistributedLock redisDistributedLock;
 
     @Mock
-    private CouponRedemptionProducer mqProducer;
+    private CouponRedemptionProducer couponRedemptionProducer;
 
     @InjectMocks
     private CouponRedemptionServiceImpl couponRedemptionService;
@@ -61,237 +56,212 @@ class CouponRedemptionServiceImplTest {
 
     @BeforeEach
     void setUp() {
-        // Initialize test data
-        request = createRedeemCouponRequest();
-        coupon = createCoupon();
-        user = createUser();
+        // 初始化测试数据
+        request = RedeemCouponRequest.builder()
+                .userId(1L)
+                .couponCode("TEST_COUPON_001")
+                .orderNo("ORDER_001")
+                .totalAmount(new BigDecimal(100))
+                .orderItems(Collections.singletonList(
+                        RedeemCouponRequest.OrderItemDto.builder()
+                                .productId(1L)
+                                .categoryId(1L)
+                                .quantity(1)
+                                .unitPrice(new BigDecimal(100))
+                                .build()
+                ))
+                .build();
+
+        coupon = Coupon.builder()
+                .id(1L)
+                .userId(1L)
+                .couponCode("TEST_COUPON_001")
+                .couponType("FIXED_AMOUNT")
+                .discountAmount(new BigDecimal(10))
+                .minOrderAmount(new BigDecimal(50))
+                .validFrom(LocalDateTime.now().minusDays(1))
+                .validTo(LocalDateTime.now().plusDays(1))
+                .maxUsage(1)
+                .usedCount(0)
+                .status("ACTIVE")
+                .createdAt(LocalDateTime.now().minusDays(2))
+                .updatedAt(LocalDateTime.now().minusDays(2))
+                .build();
+
+        user = User.builder()
+                .id(1L)
+                .username("test_user")
+                .email("test@example.com")
+                .status("ACTIVE")
+                .createdAt(LocalDateTime.now().minusDays(3))
+                .updatedAt(LocalDateTime.now().minusDays(3))
+                .build();
     }
 
     @Test
-    void testRedeemCoupon_Success() throws Exception {
-        // Mock dependencies
-        when(distributedLock.acquireLock(anyString())).thenReturn("test-lock-token");
-        when(orderRepository.existsByOrderNumberAndCouponCode(anyString(), anyString())).thenReturn(false);
-        when(couponRepository.findByCouponCode(anyString())).thenReturn(Optional.of(coupon));
-        when(userRepository.findById(anyLong())).thenReturn(Optional.of(user));
-        when(couponRepository.findByCouponCodeWithLock(anyString())).thenReturn(Optional.of(coupon));
-        doNothing().when(inventoryService).reserveInventory(any(InventoryDeductionRequest.class));
+    void testRedeemCoupon_Success() throws CouponRedemptionException {
+        // 模拟依赖
+        when(orderRepository.findByOrderNo(request.getOrderNo())).thenReturn(Optional.empty());
+        when(userRepository.findById(request.getUserId())).thenReturn(Optional.of(user));
+        when(couponRepository.findByCouponCodeWithLock(request.getCouponCode())).thenReturn(Optional.of(coupon));
+        when(redisDistributedLock.acquireLock(anyString(), anyString(), anyLong(), any())).thenReturn(true);
+        doNothing().when(inventoryService).deductInventory(any(InventoryDeductionRequest.class));
+        doNothing().when(couponRedemptionProducer).sendRedemptionSuccessMessage(any(RedeemCouponRequest.class), any(RedeemCouponResponse.class));
 
-        // Execute test
+        // 执行测试
         RedeemCouponResponse response = couponRedemptionService.redeemCoupon(request);
 
-        // Verify results
-        assertNotNull(response);
-        assertEquals(RedeemCouponResponse.RedemptionStatus.SUCCESS, response.getStatus());
-        assertEquals(BigDecimal.valueOf(10.00), response.getDiscountAmount());
-        assertEquals(BigDecimal.valueOf(90.00), response.getFinalAmount());
+        // 验证结果
+        assertTrue(response.isSuccess());
+        assertEquals("Coupon redemption successful", response.getMessage());
+        assertEquals(coupon.getId(), response.getCouponId());
+        assertEquals(new BigDecimal(10), response.getDiscountAmount());
+        assertEquals(new BigDecimal(90), response.getFinalAmount());
+        assertEquals(request.getOrderNo(), response.getOrderNo());
 
-        // Verify interactions
-        verify(couponRepository).save(coupon);
-        verify(inventoryService).reserveInventory(any(InventoryDeductionRequest.class));
-        verify(mqProducer).sendRedemptionSuccessMessage(
-                eq(request.getOrderNumber()),
-                eq(request.getCouponCode()),
-                eq(request.getUserId()),
-                eq(10.00),
-                eq(90.00)
-        );
+        // 验证依赖调用
+        verify(orderRepository, times(1)).findByOrderNo(request.getOrderNo());
+        verify(userRepository, times(1)).findById(request.getUserId());
+        verify(couponRepository, times(1)).findByCouponCodeWithLock(request.getCouponCode());
+        verify(inventoryService, times(1)).deductInventory(any(InventoryDeductionRequest.class));
+        verify(couponRepository, times(1)).save(coupon);
+        verify(orderRepository, times(1)).save(any(Order.class));
+        verify(couponRedemptionProducer, times(1)).sendRedemptionSuccessMessage(any(RedeemCouponRequest.class), any(RedeemCouponResponse.class));
+        verify(redisDistributedLock, times(1)).releaseLock(anyString(), anyString());
     }
 
     @Test
-    void testRedeemCoupon_CouponNotFound() throws Exception {
-        // Mock dependencies
-        when(distributedLock.acquireLock(anyString())).thenReturn("test-lock-token");
-        when(orderRepository.existsByOrderNumberAndCouponCode(anyString(), anyString())).thenReturn(false);
-        when(couponRepository.findByCouponCode(anyString())).thenReturn(Optional.empty());
+    void testRedeemCoupon_CouponNotFound() {
+        // 模拟依赖
+        when(orderRepository.findByOrderNo(request.getOrderNo())).thenReturn(Optional.empty());
+        when(userRepository.findById(request.getUserId())).thenReturn(Optional.of(user));
+        when(couponRepository.findByCouponCodeWithLock(request.getCouponCode())).thenReturn(Optional.empty());
+        when(redisDistributedLock.acquireLock(anyString(), anyString(), anyLong(), any())).thenReturn(true);
 
-        // Execute test
-        RedeemCouponResponse response = couponRedemptionService.redeemCoupon(request);
+        // 执行测试并验证结果
+        CouponRedemptionException exception = assertThrows(CouponRedemptionException.class,
+                () -> couponRedemptionService.redeemCoupon(request));
 
-        // Verify results
-        assertNotNull(response);
-        assertEquals(RedeemCouponResponse.RedemptionStatus.INVALID_COUPON, response.getStatus());
-        assertEquals(BigDecimal.ZERO, response.getDiscountAmount());
+        assertEquals("COUPON_NOT_FOUND", exception.getErrorCode());
+        assertEquals("Coupon not found", exception.getErrorMessage());
 
-        // Verify interactions
-        verify(mqProducer).sendRedemptionFailedMessage(
-                eq(request.getOrderNumber()),
-                eq(request.getCouponCode()),
-                eq(request.getUserId()),
-                anyString()
-        );
+        // 验证依赖调用
+        verify(orderRepository, times(1)).findByOrderNo(request.getOrderNo());
+        verify(userRepository, times(1)).findById(request.getUserId());
+        verify(couponRepository, times(1)).findByCouponCodeWithLock(request.getCouponCode());
+        verify(inventoryService, never()).deductInventory(any(InventoryDeductionRequest.class));
+        verify(couponRepository, never()).save(any(Coupon.class));
+        verify(orderRepository, never()).save(any(Order.class));
+        verify(couponRedemptionProducer, never()).sendRedemptionSuccessMessage(any(RedeemCouponRequest.class), any(RedeemCouponResponse.class));
+        verify(redisDistributedLock, times(1)).releaseLock(anyString(), anyString());
     }
 
     @Test
-    void testRedeemCoupon_CouponExpired() throws Exception {
-        // Create expired coupon
-        Coupon expiredCoupon = createCoupon();
-        expiredCoupon.setValidFrom(LocalDateTime.now().minusDays(10));
-        expiredCoupon.setValidTo(LocalDateTime.now().minusDays(1));
+    void testRedeemCoupon_CouponExpired() {
+        // 修改优惠券有效期为已过期
+        coupon.setValidTo(LocalDateTime.now().minusDays(1));
 
-        // Mock dependencies
-        when(distributedLock.acquireLock(anyString())).thenReturn("test-lock-token");
-        when(orderRepository.existsByOrderNumberAndCouponCode(anyString(), anyString())).thenReturn(false);
-        when(couponRepository.findByCouponCode(anyString())).thenReturn(Optional.of(expiredCoupon));
+        // 模拟依赖
+        when(orderRepository.findByOrderNo(request.getOrderNo())).thenReturn(Optional.empty());
+        when(userRepository.findById(request.getUserId())).thenReturn(Optional.of(user));
+        when(couponRepository.findByCouponCodeWithLock(request.getCouponCode())).thenReturn(Optional.of(coupon));
+        when(redisDistributedLock.acquireLock(anyString(), anyString(), anyLong(), any())).thenReturn(true);
 
-        // Execute test
-        RedeemCouponResponse response = couponRedemptionService.redeemCoupon(request);
+        // 执行测试并验证结果
+        CouponRedemptionException exception = assertThrows(CouponRedemptionException.class,
+                () -> couponRedemptionService.redeemCoupon(request));
 
-        // Verify results
-        assertNotNull(response);
-        assertEquals(RedeemCouponResponse.RedemptionStatus.EXPIRED, response.getStatus());
+        assertEquals("COUPON_EXPIRED", exception.getErrorCode());
+        assertEquals("Coupon is expired", exception.getErrorMessage());
+
+        // 验证依赖调用
+        verify(orderRepository, times(1)).findByOrderNo(request.getOrderNo());
+        verify(userRepository, times(1)).findById(request.getUserId());
+        verify(couponRepository, times(1)).findByCouponCodeWithLock(request.getCouponCode());
+        verify(inventoryService, never()).deductInventory(any(InventoryDeductionRequest.class));
+        verify(couponRepository, never()).save(any(Coupon.class));
+        verify(orderRepository, never()).save(any(Order.class));
+        verify(couponRedemptionProducer, never()).sendRedemptionSuccessMessage(any(RedeemCouponRequest.class), any(RedeemCouponResponse.class));
+        verify(redisDistributedLock, times(1)).releaseLock(anyString(), anyString());
     }
 
     @Test
-    void testRedeemCoupon_CouponAlreadyUsed() throws Exception {
-        // Create used coupon
-        Coupon usedCoupon = createCoupon();
-        usedCoupon.setStatus(Coupon.CouponStatus.USED);
+    void testRedeemCoupon_CouponNotBelongToUser() {
+        // 修改优惠券所属用户ID
+        coupon.setUserId(2L);
 
-        // Mock dependencies
-        when(distributedLock.acquireLock(anyString())).thenReturn("test-lock-token");
-        when(orderRepository.existsByOrderNumberAndCouponCode(anyString(), anyString())).thenReturn(false);
-        when(couponRepository.findByCouponCode(anyString())).thenReturn(Optional.of(usedCoupon));
+        // 模拟依赖
+        when(orderRepository.findByOrderNo(request.getOrderNo())).thenReturn(Optional.empty());
+        when(userRepository.findById(request.getUserId())).thenReturn(Optional.of(user));
+        when(couponRepository.findByCouponCodeWithLock(request.getCouponCode())).thenReturn(Optional.of(coupon));
+        when(redisDistributedLock.acquireLock(anyString(), anyString(), anyLong(), any())).thenReturn(true);
 
-        // Execute test
-        RedeemCouponResponse response = couponRedemptionService.redeemCoupon(request);
+        // 执行测试并验证结果
+        CouponRedemptionException exception = assertThrows(CouponRedemptionException.class,
+                () -> couponRedemptionService.redeemCoupon(request));
 
-        // Verify results
-        assertNotNull(response);
-        assertEquals(RedeemCouponResponse.RedemptionStatus.FAILED, response.getStatus());
+        assertEquals("COUPON_NOT_BELONG_TO_USER", exception.getErrorCode());
+        assertEquals("Coupon does not belong to current user", exception.getErrorMessage());
+
+        // 验证依赖调用
+        verify(orderRepository, times(1)).findByOrderNo(request.getOrderNo());
+        verify(userRepository, times(1)).findById(request.getUserId());
+        verify(couponRepository, times(1)).findByCouponCodeWithLock(request.getCouponCode());
+        verify(inventoryService, never()).deductInventory(any(InventoryDeductionRequest.class));
+        verify(couponRepository, never()).save(any(Coupon.class));
+        verify(orderRepository, never()).save(any(Order.class));
+        verify(couponRedemptionProducer, never()).sendRedemptionSuccessMessage(any(RedeemCouponRequest.class), any(RedeemCouponResponse.class));
+        verify(redisDistributedLock, times(1)).releaseLock(anyString(), anyString());
     }
 
     @Test
-    void testRedeemCoupon_MinOrderAmountNotMet() throws Exception {
-        // Create coupon with min order amount higher than request
-        Coupon couponWithMinAmount = createCoupon();
-        couponWithMinAmount.setMinOrderAmount(BigDecimal.valueOf(200.00));
+    void testRedeemCoupon_InventoryInsufficient() {
+        // 模拟依赖
+        when(orderRepository.findByOrderNo(request.getOrderNo())).thenReturn(Optional.empty());
+        when(userRepository.findById(request.getUserId())).thenReturn(Optional.of(user));
+        when(couponRepository.findByCouponCodeWithLock(request.getCouponCode())).thenReturn(Optional.of(coupon));
+        when(redisDistributedLock.acquireLock(anyString(), anyString(), anyLong(), any())).thenReturn(true);
+        doThrow(new CouponRedemptionException("INVENTORY_INSUFFICIENT", "Insufficient inventory"))
+                .when(inventoryService).deductInventory(any(InventoryDeductionRequest.class));
 
-        // Mock dependencies
-        when(distributedLock.acquireLock(anyString())).thenReturn("test-lock-token");
-        when(orderRepository.existsByOrderNumberAndCouponCode(anyString(), anyString())).thenReturn(false);
-        when(couponRepository.findByCouponCode(anyString())).thenReturn(Optional.of(couponWithMinAmount));
-        when(userRepository.findById(anyLong())).thenReturn(Optional.of(user));
+        // 执行测试并验证结果
+        CouponRedemptionException exception = assertThrows(CouponRedemptionException.class,
+                () -> couponRedemptionService.redeemCoupon(request));
 
-        // Execute test
-        RedeemCouponResponse response = couponRedemptionService.redeemCoupon(request);
+        assertEquals("INVENTORY_INSUFFICIENT", exception.getErrorCode());
+        assertEquals("Insufficient inventory", exception.getErrorMessage());
 
-        // Verify results
-        assertNotNull(response);
-        assertEquals(RedeemCouponResponse.RedemptionStatus.INSUFFICIENT_FUNDS, response.getStatus());
+        // 验证依赖调用
+        verify(orderRepository, times(1)).findByOrderNo(request.getOrderNo());
+        verify(userRepository, times(1)).findById(request.getUserId());
+        verify(couponRepository, times(1)).findByCouponCodeWithLock(request.getCouponCode());
+        verify(inventoryService, times(1)).deductInventory(any(InventoryDeductionRequest.class));
+        verify(couponRepository, never()).save(any(Coupon.class));
+        verify(orderRepository, never()).save(any(Order.class));
+        verify(couponRedemptionProducer, never()).sendRedemptionSuccessMessage(any(RedeemCouponRequest.class), any(RedeemCouponResponse.class));
+        verify(redisDistributedLock, times(1)).releaseLock(anyString(), anyString());
     }
 
     @Test
-    void testRedeemCoupon_InventoryShortage() throws Exception {
-        // Mock dependencies
-        when(distributedLock.acquireLock(anyString())).thenReturn("test-lock-token");
-        when(orderRepository.existsByOrderNumberAndCouponCode(anyString(), anyString())).thenReturn(false);
-        when(couponRepository.findByCouponCode(anyString())).thenReturn(Optional.of(coupon));
-        when(userRepository.findById(anyLong())).thenReturn(Optional.of(user));
-        when(couponRepository.findByCouponCodeWithLock(anyString())).thenReturn(Optional.of(coupon));
-        doThrow(new InventoryException(InventoryException.ErrorCode.INSUFFICIENT_INVENTORY))
-                .when(inventoryService).reserveInventory(any(InventoryDeductionRequest.class));
+    void testRedeemCoupon_LockAcquireFailed() {
+        // 模拟依赖
+        when(redisDistributedLock.acquireLock(anyString(), anyString(), anyLong(), any())).thenReturn(false);
 
-        // Execute test
-        RedeemCouponResponse response = couponRedemptionService.redeemCoupon(request);
+        // 执行测试并验证结果
+        CouponRedemptionException exception = assertThrows(CouponRedemptionException.class,
+                () -> couponRedemptionService.redeemCoupon(request));
 
-        // Verify results
-        assertNotNull(response);
-        assertEquals(RedeemCouponResponse.RedemptionStatus.INVENTORY_SHORTAGE, response.getStatus());
-    }
+        assertEquals("LOCK_ACQUIRE_FAILED", exception.getErrorCode());
+        assertEquals("Failed to acquire lock, please try again later", exception.getErrorMessage());
 
-    @Test
-    void testRedeemCoupon_DistributedLockFailed() throws Exception {
-        // Mock dependencies
-        when(distributedLock.acquireLock(anyString())).thenReturn(null);
-
-        // Execute test
-        RedeemCouponResponse response = couponRedemptionService.redeemCoupon(request);
-
-        // Verify results
-        assertNotNull(response);
-        assertEquals(RedeemCouponResponse.RedemptionStatus.FAILED, response.getStatus());
-    }
-
-    @Test
-    void testValidateCoupon_Success() throws Exception {
-        // Mock dependencies
-        when(orderRepository.existsByOrderNumberAndCouponCode(anyString(), anyString())).thenReturn(false);
-        when(couponRepository.findByCouponCode(anyString())).thenReturn(Optional.of(coupon));
-        when(userRepository.findById(anyLong())).thenReturn(Optional.of(user));
-        when(inventoryService.checkInventoryAvailability(anyLong(), anyInt())).thenReturn(true);
-
-        // Execute test - should not throw exception
-        assertDoesNotThrow(() -> couponRedemptionService.validateCoupon(request));
-    }
-
-    @Test
-    void testValidateCoupon_CouponNotApplicable() throws Exception {
-        // Create coupon with specific category restriction
-        Coupon restrictedCoupon = createCoupon();
-        restrictedCoupon.setApplicableCategories("999"); // Category not in order
-
-        // Mock dependencies
-        when(orderRepository.existsByOrderNumberAndCouponCode(anyString(), anyString())).thenReturn(false);
-        when(couponRepository.findByCouponCode(anyString())).thenReturn(Optional.of(restrictedCoupon));
-        when(userRepository.findById(anyLong())).thenReturn(Optional.of(user));
-        when(inventoryService.checkInventoryAvailability(anyLong(), anyInt())).thenReturn(true);
-
-        // Execute test - should throw exception
-        assertThrows(CouponRedemptionException.class,
-                () -> couponRedemptionService.validateCoupon(request),
-                "Coupon is not applicable to this order");
-    }
-
-    // Helper methods to create test data
-    private RedeemCouponRequest createRedeemCouponRequest() {
-        RedeemCouponRequest request = new RedeemCouponRequest();
-        request.setOrderNumber("ORDER-2023-001");
-        request.setUserId(123L);
-        request.setCouponCode("COUPON-2023-001");
-        request.setOrderTotalAmount(BigDecimal.valueOf(100.00));
-
-        List<RedeemCouponRequest.OrderItemDto> items = new ArrayList<>();
-        RedeemCouponRequest.OrderItemDto item = new RedeemCouponRequest.OrderItemDto();
-        item.setProductId(101L);
-        item.setProductName("Test Product");
-        item.setCategoryId(1L);
-        item.setCategoryName("Test Category");
-        item.setQuantity(2);
-        item.setUnitPrice(BigDecimal.valueOf(50.00));
-        items.add(item);
-
-        request.setOrderItems(items);
-        return request;
-    }
-
-    private Coupon createCoupon() {
-        Coupon coupon = new Coupon();
-        coupon.setId(1L);
-        coupon.setUserId(123L);
-        coupon.setCouponCode("COUPON-2023-001");
-        coupon.setType(Coupon.CouponType.FLAT_DISCOUNT);
-        coupon.setDiscountValue(BigDecimal.valueOf(10.00));
-        coupon.setMinOrderAmount(BigDecimal.valueOf(50.00));
-        coupon.setMaxDiscountAmount(null);
-        coupon.setValidFrom(LocalDateTime.now().minusDays(1));
-        coupon.setValidTo(LocalDateTime.now().plusDays(30));
-        coupon.setApplicableCategories("1,2,3");
-        coupon.setApplicableProducts(null);
-        coupon.setMaxUsagePerUser(1);
-        coupon.setTotalQuantity(100);
-        coupon.setUsedQuantity(0);
-        coupon.setStatus(Coupon.CouponStatus.ACTIVE);
-        return coupon;
-    }
-
-    private User createUser() {
-        User user = new User();
-        user.setId(123L);
-        user.setUsername("testuser");
-        user.setEmail("test@example.com");
-        user.setStatus(User.UserStatus.ACTIVE);
-        user.setCreditScore(600);
-        return user;
+        // 验证依赖调用
+        verify(orderRepository, never()).findByOrderNo(anyString());
+        verify(userRepository, never()).findById(anyLong());
+        verify(couponRepository, never()).findByCouponCodeWithLock(anyString());
+        verify(inventoryService, never()).deductInventory(any(InventoryDeductionRequest.class));
+        verify(couponRepository, never()).save(any(Coupon.class));
+        verify(orderRepository, never()).save(any(Order.class));
+        verify(couponRedemptionProducer, never()).sendRedemptionSuccessMessage(any(RedeemCouponRequest.class), any(RedeemCouponResponse.class));
+        verify(redisDistributedLock, never()).releaseLock(anyString(), anyString());
     }
 }
