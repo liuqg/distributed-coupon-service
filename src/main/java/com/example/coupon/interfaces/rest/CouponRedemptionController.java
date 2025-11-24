@@ -1,4 +1,4 @@
-package com.example.coupon.interface.rest;
+package com.example.coupon.interfaces.rest;
 
 import com.example.coupon.domain.dto.RedeemCouponRequest;
 import com.example.coupon.domain.dto.RedeemCouponResponse;
